@@ -74,6 +74,58 @@ test("opening and switching request metadata and just one recent chunk", async (
   assert.deepEqual(ids(app.cachedThread("a")), ["latest"]);
 });
 
+test("compaction shows live progress and one saved marker even with tool activity hidden", async (t) => {
+  const app = fixture(t);
+  app.state.chatDefaults.toolActivity = "hide";
+  const running = { turn: { id: "turn", status: "inProgress" } };
+  const params = { threadId: "a", turnId: "turn", item: { id: "live", type: "contextCompaction" } };
+  const markers = () => app.ui.messages.querySelectorAll("details.activity:not([hidden]) .activity-title");
+  await open(app, "a", [running], "");
+  app.handleNotification("item/started", params);
+  assert.equal(app.ui.thinkingLabel.textContent, "Compacting context…");
+  assert.equal(app.ui.thinkingIndicator.hidden, false);
+  assert.equal(markers().length, 0);
+
+  await open(app, "b", [turn()], "");
+  assert.equal(app.ui.thinkingIndicator.hidden, true);
+  await open(app, "a", [running], "");
+  assert.equal(app.ui.thinkingLabel.textContent, "Compacting context…");
+  app.handleNotification("item/completed", params);
+  assert.equal(app.ui.thinkingLabel.textContent, "Thinking.");
+  assert.deepEqual(Array.from(markers(), (node) => node.textContent), ["Context compacted"]);
+
+  // Earlier backends assign a different item ID when replaying a saved marker.
+  const saved = { turnId: "turn", item: { id: "item-3", type: "contextCompaction" } };
+  const records = [turn(), saved, item("answer")];
+  await tick();
+  app.downloads.at(-1).finish(page(records));
+  await app.state.threadReconciliations.get("a").promise;
+  assert.deepEqual(ids(app.cachedThread("a")), ["answer", "item-3"]);
+  assert.deepEqual(Array.from(markers(), (node) => node.textContent), ["Context compacted"]);
+  assert.ok(app.ui.messages.querySelector(".message").nextElementSibling.contains(markers()[0]));
+
+  app.state.connectionGeneration += 1;
+  await open(app, "a", records, "");
+  assert.deepEqual(Array.from(markers(), (node) => node.textContent), ["Context compacted"]);
+});
+
+test("ending a turn during compaction clears the status without claiming completion", async (t) => {
+  const app = fixture(t);
+  await open(app, "a", [turn()], "");
+  app.handleNotification("item/started", {
+    threadId: "a", turnId: "turn", item: { id: "unfinished", type: "contextCompaction" },
+  });
+  app.handleNotification("turn/completed", {
+    threadId: "a", turn: { id: "turn", status: "interrupted", items: [] },
+  });
+  assert.equal(app.ui.thinkingIndicator.hidden, true);
+  assert.equal(app.ui.messages.querySelector("details.activity"), null);
+  await tick();
+  app.downloads.at(-1).finish(page([{ turn: { id: "turn", status: "interrupted" } }]));
+  await app.state.threadReconciliations.get("a").promise;
+  assert.equal(app.ui.messages.querySelector("details.activity"), null);
+});
+
 test("upward scroll fetches one older page, with no duplicate requests or saved messages", async (t) => {
   const app = fixture(t);
   await open(app, "a", [turn(), item("latest", "Repeated")]);

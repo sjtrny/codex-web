@@ -178,6 +178,7 @@ const state = {
   pending: new Map(),
   threadId: null,
   activeTurns: new Map(),
+  activeCompactions: new Map(),
   activeModels: new Map(),
   chatModels: new Map(),
   turnModels: loadTurnModels(),
@@ -765,10 +766,11 @@ function renderThinkingIndicator(busy = selectedThreadBusy()) {
     || pendingAsyncQuestions(state.threadId).length > 0;
   const waitingOnApproval = requests.some((card) => card.requestKind === "approval")
     || flags.includes("waitingOnApproval");
+  const compacting = state.activeCompactions.get(state.threadId)?.turnId === selectedTurnId();
+  const progressLabel = compacting ? "Compacting context…" : "Thinking.";
   const label = waitingOnInput ? "Waiting for your answer"
     : waitingOnApproval ? "Waiting for approval"
-      : inputs.length ? "Working — question pending"
-        : "Thinking.";
+      : inputs.length ? "Working — question pending" : progressLabel;
   ui.thinkingLabel.textContent = label;
   ui.thinkingLabel.title = label;
   ui.thinkingIndicator.classList.toggle("waiting", waitingOnInput || waitingOnApproval);
@@ -783,6 +785,7 @@ function rememberThreadStatus(threadId, status) {
   // Saved-chat snapshots can lag behind notifications, including completion.
   // Keep the latest live status authoritative until the connection is reset.
   state.liveThreadStatuses.set(threadId, status);
+  if (status?.type !== "active") state.activeCompactions.delete(threadId);
   const cached = cachedThread(threadId, false);
   if (cached) cached.thread.status = status;
 }
@@ -1026,6 +1029,7 @@ function orderTurnItems(items = []) {
   // Reconciliation can append live-only tools after the terminal answer. Move
   // only that answer behind them: asynchronous questions also use final_answer,
   // and steering can place another user message after an earlier final answer.
+  // Compaction recorded after the answer belongs there.
   const finalIndex = ordered.findLastIndex((item) => (
     item?.type === "agentMessage" || item?.type === "userMessage"
   ));
@@ -1036,10 +1040,12 @@ function orderTurnItems(items = []) {
     || finalAnswer.questions?.length
     || finalIndex === ordered.length - 1
   ) return ordered;
+  const trailing = ordered.slice(finalIndex + 1);
   return [
     ...ordered.slice(0, finalIndex),
-    ...ordered.slice(finalIndex + 1),
+    ...trailing.filter((item) => item.type !== "contextCompaction"),
     finalAnswer,
+    ...trailing.filter((item) => item.type === "contextCompaction"),
   ];
 }
 
@@ -3163,6 +3169,7 @@ async function connect() {
     accountControls?.connectionChanged(false);
     window.clearTimeout(state.usageRefreshTimer);
     state.activeTurns.clear();
+    state.activeCompactions.clear();
     state.activeModels.clear();
     state.liveThreadStatuses.clear();
     state.threadQuestionReads.clear();
@@ -3296,6 +3303,7 @@ function handleNotification(method, params) {
     case "thread/deleted":
       removeRequestsForTurn(params.threadId);
       state.liveThreadStatuses.delete(params.threadId);
+      state.activeCompactions.delete(params.threadId);
       state.activeTurns.delete(params.threadId);
       state.activeModels.delete(params.threadId);
       state.chatModels.delete(params.threadId);
@@ -3353,6 +3361,11 @@ function handleNotification(method, params) {
       refreshThreads();
       return;
     case "item/started":
+      if (params.item?.type === "contextCompaction") {
+        state.activeCompactions.set(params.threadId, { turnId: params.turnId, itemId: params.item.id });
+        setThreadActivity(params.threadId, params.turnId);
+        return;
+      }
       cacheItemUpdate(params);
       reconcileMissingTurnPrefix(params);
       if (params.threadId === state.threadId) {
@@ -3361,8 +3374,18 @@ function handleNotification(method, params) {
       }
       return;
     case "item/completed":
-      cacheItemUpdate(params);
-      reconcileMissingTurnPrefix(params);
+      if (params.item?.type === "contextCompaction") {
+        const active = state.activeCompactions.get(params.threadId);
+        if (active && active.turnId === params.turnId && active.itemId === params.item.id) {
+          state.activeCompactions.delete(params.threadId);
+        }
+        // Older servers assign a different ID to the saved marker. Paint the
+        // notification now and let history supply the single cached copy.
+        void reconcileThreadHistory(params.threadId);
+      } else {
+        cacheItemUpdate(params);
+        reconcileMissingTurnPrefix(params);
+      }
       rememberThreadPrompt(params.threadId, params.item);
       if (params.threadId === state.threadId) {
         renderItem(params.item, true, params.threadId, params.turnId);
@@ -4299,6 +4322,11 @@ function renderItem(item, completed, threadId = state.threadId, turnId = null) {
       );
       break;
     case "contextCompaction":
+      if (completed) {
+        upsertActivity(itemId, "Context compacted",
+          "Codex summarized earlier messages to make room for the conversation to continue.",
+          false, threadId, turnId, false, messageTime);
+      }
       break;
     default:
       if (completed) {
