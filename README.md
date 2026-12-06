@@ -359,6 +359,11 @@ do not represent real backend load or a physical mobile device.
 
 ### Conversation history downloads
 
+While Codex summarizes earlier messages, the chat status reads **Compacting
+context…**. When it finishes, a **Context compacted** entry appears in the
+transcript. You can also see these entries when you reopen a chat, including
+when tool activity is hidden.
+
 Set `CODEX_WEB_HISTORY_CHUNK_BYTES` to the maximum history data size per download:
 
 ```dotenv
