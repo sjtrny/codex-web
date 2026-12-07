@@ -27,6 +27,7 @@ class ConversationListTests(unittest.IsolatedAsyncioTestCase):
             "path": "/private/session/path", "extra": {"large": "x" * 100000},
         }], "nextCursor": "next"}
         self.error = None
+        self.metadata = {}
 
         async def websocket(request):
             socket = web.WebSocketResponse()
@@ -37,8 +38,12 @@ class ConversationListTests(unittest.IsolatedAsyncioTestCase):
                     continue
                 method = payload["method"]
                 self.calls.append((method, payload["params"]))
-                assert method in {"initialize", "thread/list"}, method
-                if method == "thread/list" and self.error:
+                assert method in {"initialize", "thread/list", "thread/read"}, method
+                if method == "thread/read":
+                    thread = self.metadata.get(payload["params"]["threadId"])
+                    reply = {"result": {"thread": thread}} if thread else {"error": {"message": "Missing thread"}}
+                    await socket.send_json({"id": payload["id"], **reply})
+                elif method == "thread/list" and self.error:
                     await socket.send_json({"id": payload["id"], "error": self.error})
                 else:
                     await socket.send_json({"id": payload["id"], "result": {} if method == "initialize" else self.result})
@@ -84,6 +89,28 @@ class ConversationListTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(response.status, 200)
             self.assertEqual(await response.json(), self.result)
         self.assertEqual(self.calls[-1][1]["cursor"], "older-page")
+
+    async def test_fork_lookup_returns_only_confirmed_flags_without_history(self):
+        self.metadata = {
+            "source": {"id": "source", "forkedFromId": None},
+            "fork": {"id": "fork", "forkedFromId": "source", "preview": "Private text"},
+            "nested": {"id": "nested", "forkedFromId": "fork"},
+            "unknown": {"id": "unknown"},
+            "mismatch": {"id": "another", "forkedFromId": "source"},
+        }
+        ids = ["source", "missing", "fork", "unknown", "mismatch", "nested", "fork"]
+        url = self.server.make_url("/api/thread-forks")
+        async with self.client.post(url, json={"threadIds": ids}) as response:
+            self.assertEqual(response.status, 200)
+            self.assertEqual(response.headers["Cache-Control"], "no-store")
+            self.assertEqual(await response.json(), {"source": False, "fork": True, "nested": True})
+        self.assertEqual(self.calls[1:], [("thread/read", {"threadId": key, "includeTurns": False})
+                                         for key in dict.fromkeys(ids)])
+        self.calls.clear()
+        for invalid in ([], [None], ["a"] * 51, "source"):
+            async with self.client.post(url, json={"threadIds": invalid}) as response:
+                self.assertEqual(response.status, 400)
+        self.assertEqual(self.calls, [])
 
     async def test_bad_requests_and_backend_failures_cannot_retire_pins(self):
         for params in ([], {"cursor": 1}, {"cursor": ""}, {"cursor": "x" * 16385}):

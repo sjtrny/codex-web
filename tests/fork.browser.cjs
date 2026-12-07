@@ -1,6 +1,6 @@
 "use strict";
 
-// Loopback UI and simulated app-server: no real conversations or tasks are changed.
+// Use simulated conversations with local assets or a deployed CODEX_WEB_BASE_URL.
 const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
 const http = require("node:http");
@@ -42,8 +42,12 @@ async function main() {
     page.setDefaultTimeout(7000);
     const errors = [];
     page.on("pageerror", (error) => errors.push(error.message));
+    await page.route("**/api/**", (route) => {
+      errors.push(`Unexpected HTTP request: ${route.request().method()} ${new URL(route.request().url()).pathname}`);
+      return route.abort();
+    });
     await page.route("**/api/config", (route) => route.fulfill({
-      json: { defaultCwd: "/workspaces", workspaceRoot: "/workspaces", chatDefaults: {} },
+      json: { defaultCwd: "/workspaces", workspaceRoot: "/workspaces", chatDefaults: {}, threadListHttp: true },
     }));
     const source = {
       id: "source", name: "Explore a different approach", cwd: "/workspaces/project",
@@ -65,10 +69,23 @@ async function main() {
       ],
     };
     const original = JSON.stringify(source);
-    const threads = new Map([[source.id, source]]);
+    const saved = { ...source, id: "old-fork", name: "Saved fork", forkedFromId: source.id };
+    const threads = new Map([[source.id, source], [saved.id, saved]]);
+    await page.route("**/api/pins", (route) => route.fulfill({
+      json: { storeId: "fixture", revision: 1, threadIds: [saved.id] },
+    }));
+    await page.route("**/api/threads", (route) => route.fulfill({
+      json: { data: [...threads.values()].map(({ turns, ...thread }) => ({ ...thread, forkedFromId: null })), nextCursor: null },
+    }));
+    await page.route("**/api/thread-forks", (route) => route.fulfill({
+      json: Object.fromEntries(route.request().postDataJSON().threadIds.map((id) => [id, Boolean(threads.get(id)?.forkedFromId)])),
+    }));
+    const headerFork = page.locator(".topbar").getByRole("img", { name: "Forked chat" });
+    const rowFork = (id) => page.locator(`#threads a[href="/?thread=${id}"]`).getByRole("img", { name: "Forked chat" });
     const received = [];
     let pendingFork;
     let failFork = true;
+    let forkCount = 0;
     await page.routeWebSocket("**/ws", (socket) => {
       const send = (message) => socket.send(JSON.stringify(message));
       socket.onMessage((data) => {
@@ -77,6 +94,7 @@ async function main() {
         if (!message.method || message.id == null) return;
         let result;
         switch (message.method) {
+          case "account/read": result = { account: null, requiresOpenaiAuth: false }; break;
           case "account/rateLimits/read": result = {}; break;
           case "initialize": result = { userAgent: "fork-browser-test" }; break;
           case "model/list":
@@ -96,7 +114,7 @@ async function main() {
                 const parent = threads.get(message.params.threadId);
                 const index = parent.turns.findIndex((turn) => turn.id === message.params.lastTurnId);
                 const thread = {
-                  ...structuredClone(parent), id: `fork-${threads.size}`,
+                  ...structuredClone(parent), id: `fork-${++forkCount}`,
                   forkedFromId: message.params.threadId,
                   turns: structuredClone(parent.turns.slice(0, index + 1)),
                   createdAt: 1789603300 + threads.size,
@@ -104,8 +122,9 @@ async function main() {
                 };
                 threads.set(thread.id, thread);
                 // The event can precede the response without duplicating the chat.
-                send({ method: "thread/started", params: { thread } });
-                send({ id: message.id, result: { thread } });
+                const summary = { ...thread, forkedFromId: null };
+                send({ method: "thread/started", params: { thread: summary } });
+                send({ id: message.id, result: { thread: summary } });
               };
             }
             return;
@@ -130,7 +149,7 @@ async function main() {
       });
     });
 
-    const base = `http://127.0.0.1:${server.address().port}`;
+    const base = process.env.CODEX_WEB_BASE_URL || `http://127.0.0.1:${server.address().port}`;
     await page.goto(`${base}/?thread=source`);
     await page.waitForFunction(() => {
       const buttons = [...document.querySelectorAll(".message-fork")];
@@ -140,6 +159,9 @@ async function main() {
     assert.equal(await page.locator(".message.user .message-toolbar").count(), 0);
     assert.equal(await page.locator(".message.user .message-fork").count(), 0);
     assert.equal(await page.locator("#fork-thread").count(), 0);
+    await rowFork(saved.id).waitFor();
+    assert.equal(await headerFork.count(), 0);
+    assert.equal(await rowFork(source.id).count(), 0);
     const commentary = page.locator(".message.agent").filter({ hasText: "I’ll compare the tradeoffs." });
     assert.equal(await commentary.locator(".message-toolbar").count(), 0);
     const finalResponses = page.locator(".message.agent:has(.message-toolbar)");
@@ -179,13 +201,17 @@ async function main() {
     });
     pendingFork();
     await page.waitForURL("**/?thread=fork-1");
-    await page.locator("#thread-title").getByText("Fork: Explore a different approach", { exact: true }).waitFor();
+    await page.locator("#thread-title").getByText(source.name, { exact: true }).waitFor();
+    await headerFork.waitFor();
+    await rowFork("fork-1").waitFor();
     assert.equal(await page.locator("#prompt").inputValue(), "");
     assert.equal(await page.locator('#threads a[href="/?thread=fork-1"]').count(), 1);
     assert.ok(!received.some((message) => message.method.startsWith("turn/")));
     await screenshot("desktop-response-fork");
 
     await page.locator('#threads a[href="/?thread=source"]').click();
+    await headerFork.waitFor({ state: "hidden" });
+    await rowFork("fork-1").waitFor();
     assert.equal(await page.locator("#prompt").inputValue(), "Keep this unsent draft in the original chat");
     assert.equal(await page.locator(".message.user .message-toolbar").count(), 0);
     await page.locator('#threads a[href="/?thread=fork-1"]').click();
@@ -197,6 +223,8 @@ async function main() {
     await page.waitForFunction(() => !document.getElementById("send").disabled);
     await page.reload();
     await page.getByText("This reply belongs only to the response fork.", { exact: true }).waitFor();
+    await headerFork.waitFor();
+    await rowFork(saved.id).waitFor();
     await page.getByRole("button", { name: "Model and chat settings", exact: true }).click();
     assert.equal(await page.getByLabel("Working folder").inputValue(), "/workspaces/fork-example");
     await page.getByRole("button", { name: "Close chat settings" }).click();
@@ -207,6 +235,11 @@ async function main() {
 
     for (const width of [390, 320]) {
       await page.setViewportSize({ width, height: 740 });
+      assert.ok(await headerFork.isVisible());
+      await page.locator("#menu").click();
+      await rowFork("fork-1").waitFor();
+      await screenshot(`mobile-fork-sidebar-${width}`);
+      await page.locator("#close-sidebar").click();
       const forkButtons = page.locator(".message-fork");
       const count = await forkButtons.count();
       assert.equal(count, 3);
@@ -239,6 +272,12 @@ async function main() {
     pendingFork();
     await page.waitForURL("**/?thread=fork-2");
     await page.getByText("This reply belongs only to the response fork.", { exact: true }).waitFor();
+    await headerFork.waitFor();
+    await page.locator("#menu").click();
+    await rowFork("fork-2").waitFor();
+    await page.locator("#new-thread").click();
+    await headerFork.waitFor({ state: "hidden" });
+    assert.equal(await page.locator("#thread-title").textContent(), "New thread");
     assert.equal(threads.get("fork-2").forkedFromId, "fork-1");
     assert.deepEqual(errors, []);
     console.log("fork-browser=ok");

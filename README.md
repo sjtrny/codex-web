@@ -269,7 +269,8 @@ sidebar activity with delayed history responses, background tasks, and reconnect
 
 Each saved final **Codex** response has a compact action toolbar below it. Select
 **Fork** to open a separate chat that includes the response's completed turn and
-omits later turns. The new chat is labelled **Fork:** in the chat list. There is
+omits later turns. A branch icon marks forked chats in the sidebar. Opening a
+fork shows the same icon and a **Forked** badge beside its title. There is
 no fork action on user messages or Codex commentary and progress messages.
 
 App-server stores fork boundaries by turn, not by individual response item. The

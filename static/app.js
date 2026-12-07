@@ -124,6 +124,7 @@ const ui = {
   themeDark: el("theme-dark"),
   themeSummary: el("theme-summary"),
   title: el("thread-title"),
+  threadFork: document.querySelector(".topbar .fork-indicator"),
   cwd: el("cwd"),
   settingsToggle: el("settings-toggle"),
   settingsDialog: el("settings-dialog"),
@@ -201,6 +202,8 @@ const state = {
   pinsStoreId: null,
   pinsSyncPromise: null,
   threadNodes: new Map(),
+  threadForks: new Map(),
+  pendingForkChecks: new Set(),
   provisionalThreads: new Map(),
   threadRefreshId: 0,
   threadListHttp: false,
@@ -4620,6 +4623,7 @@ function renderThreadHistory(thread) {
 
 function renderCachedThread(entry) {
   const thread = entry.thread;
+  if (thread.forkedFromId) state.threadForks.set(thread.id, true);
   ui.title.textContent = threadLabel(thread);
   renderWorkingFolder();
   renderThreadHistory(thread);
@@ -4648,8 +4652,7 @@ function renderCachedThread(entry) {
 }
 
 function threadLabel(thread) {
-  const label = thread.name || thread.preview || "Untitled thread";
-  return thread.forkedFromId ? `Fork: ${label}` : label;
+  return thread.name || thread.preview || "Untitled thread";
 }
 
 function threadActivityTimestamp(thread) {
@@ -4800,6 +4803,7 @@ function plainPrimaryClick(event) {
 function renderThreads(threads, reconcileActivity = false) {
   const sortedThreads = sortThreadsByActivity(threads);
   for (const thread of sortedThreads) {
+    if (thread.forkedFromId) state.threadForks.set(thread.id, true);
     const status = state.liveThreadStatuses.get(thread.id) || thread.status;
     if (reconcileActivity) {
       if (status?.type === "active" && !state.activeTurns.has(thread.id)) {
@@ -4841,13 +4845,10 @@ function renderThreads(threads, reconcileActivity = false) {
       ? new Date(activityTimestamp * 1000).toLocaleString()
       : "Unknown time";
     meta.textContent = `${timestamp} · ${running ? "active" : (status?.type || "unknown")}`;
-    const pinLabel = `${pinned ? "Unpin" : "Pin"} conversation: ${threadLabel(thread)}`;
-    pin.setAttribute("aria-label", pinLabel);
     pin.setAttribute("aria-pressed", String(pinned));
     pin.disabled = !state.pinsLoaded;
     pin.setAttribute("aria-disabled", String(!state.pinsLoaded || state.pinsPending.has(thread.id)));
     pin.setAttribute("aria-busy", String(state.pinsPending.has(thread.id)));
-    pin.title = pinLabel;
     nextNodes.set(thread.id, item);
     ui.threads.append(row);
   }
@@ -4855,6 +4856,7 @@ function renderThreads(threads, reconcileActivity = false) {
     if (!nextNodes.has(threadId)) item.row.remove();
   }
   state.threadNodes = nextNodes;
+  renderForkIndicators();
   if (focused && document.activeElement !== focused && ui.threads.contains(focused)) {
     focused.focus({ preventScroll: true });
   }
@@ -4868,6 +4870,7 @@ function createThreadRow(threadId) {
   const meta = document.createElement("small");
   const heading = document.createElement("span");
   heading.className = "thread-heading";
+  const fork = ui.threadFork.cloneNode(true);
   const question = document.createElement("span");
   question.className = "thread-question";
   question.textContent = "?";
@@ -4875,7 +4878,7 @@ function createThreadRow(threadId) {
   question.setAttribute("aria-label", "Question awaiting your reply");
   question.title = "Question awaiting your reply";
   question.hidden = true;
-  heading.append(title, question);
+  heading.append(fork, title, question);
   link.append(heading, meta);
   link.addEventListener("click", (event) => {
     if (!plainPrimaryClick(event)) return;
@@ -4890,7 +4893,47 @@ function createThreadRow(threadId) {
   pin.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="m16 3 5 5-4 1-4 4-1 4-5-5 4-1 4-4z"></path><path d="m2 22 7-7"></path></svg>';
   pin.addEventListener("click", () => setThreadPinned(threadId, !state.pinnedThreads.has(threadId)));
   row.append(link, pin);
-  return { row, link, title, meta, pin, question };
+  return { row, link, title, meta, pin, question, fork };
+}
+
+function renderForkIndicators() {
+  ui.threadFork.hidden = !state.threadForks.get(state.threadId);
+  for (const [id, { fork, pin, title }] of state.threadNodes) {
+    fork.hidden = !state.threadForks.get(id);
+    const action = state.pinnedThreads.has(id) ? "Unpin" : "Pin";
+    const pinLabel = `${action} ${fork.hidden ? "" : "forked "}conversation: ${title.textContent}`;
+    pin.setAttribute("aria-label", pinLabel);
+    pin.title = pinLabel;
+  }
+}
+
+async function refreshThreadForks(threadIds) {
+  if (!state.threadListHttp) return;
+  // A null list field is inconclusive. Resolve visible rows in the background
+  // and remember confirmed results across list updates and chat switches.
+  const missing = threadIds.filter((id) => !state.threadForks.has(id) && !state.pendingForkChecks.has(id));
+  for (const id of missing) state.pendingForkChecks.add(id);
+  try {
+    for (let i = 0; i < missing.length; i += THREAD_LIST_PARAMS.limit) {
+      const batch = missing.slice(i, i + THREAD_LIST_PARAMS.limit);
+      const response = await fetch("/api/thread-forks", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ threadIds: batch }), cache: "no-store", priority: "low",
+      });
+      if (!response.ok) return;
+      const forks = await response.json();
+      for (const id of batch) {
+        if (typeof forks?.[id] === "boolean" && !state.threadForks.get(id)) {
+          state.threadForks.set(id, forks[id]);
+        }
+      }
+      renderForkIndicators();
+    }
+  } catch {
+    // Keep known markers. A later list refresh retries unavailable metadata.
+  } finally {
+    for (const id of missing) state.pendingForkChecks.delete(id);
+  }
 }
 
 function showStartedThread(thread) {
@@ -4943,10 +4986,13 @@ async function refreshThreads() {
       .filter((thread) => state.pinnedThreads.has(thread.id) && !foundIds.has(thread.id)
         && !state.provisionalThreads.has(thread.id))
       .map((thread) => [thread.id, thread]));
-    const render = () => renderThreads(mergeProvisionalThreads([
-      ...recent,
-      ...[...pins.values()].filter((thread) => state.pinnedThreads.has(thread.id)),
-    ]), true);
+    const render = () => {
+      renderThreads(mergeProvisionalThreads([
+        ...recent,
+        ...[...pins.values()].filter((thread) => state.pinnedThreads.has(thread.id)),
+      ]), true);
+      void refreshThreadForks(state.threads.map((thread) => thread.id));
+    };
     render();
     updateControls();
     void refreshThreadQuestions(state.threads);
@@ -5007,6 +5053,7 @@ async function openThread(threadId, showErrors = true) {
     appendMessageNode(loading);
   }
   renderThreads(state.threads);
+  void refreshThreadForks([threadId]);
   updateControls();
   // The HTTP sidebar may be ready before the live socket. Remember the
   // selection now; connection initialization opens the latest selected chat.
@@ -5105,6 +5152,7 @@ async function forkFromResponse(entry) {
     if (!thread?.id || thread.id === sourceId) {
       throw new Error("The server did not return a separate chat.");
     }
+    state.threadForks.set(thread.id, true);
     state.settingsByThread.set(thread.id, settings);
     persistChatSettings();
     mergeThreadSnapshot(thread);

@@ -42,7 +42,7 @@ PIN_CLIENTS = web.AppKey("pin_clients", set)
 MAX_PIN_IMPORT_IDS = 10000
 
 
-def valid_pin_id(value: object) -> bool:
+def valid_thread_id(value: object) -> bool:
     return (isinstance(value, str) and 0 < len(value) <= 256
             and value == value.strip() and not any(ord(char) < 32 for char in value))
 
@@ -78,11 +78,11 @@ async def pinned_threads(request: web.Request) -> web.Response:
         if request.path.endswith("/migrate"):
             ids = body.get("threadIds")
             if (not isinstance(ids, list) or len(ids) > MAX_PIN_IMPORT_IDS
-                    or not all(valid_pin_id(value) for value in ids)):
+                    or not all(valid_thread_id(value) for value in ids)):
                 return web.json_response({"error": "Invalid pinned conversation IDs"}, status=400)
             updates["imports"] = ids
         else:
-            if not valid_pin_id(body.get("threadId")) or type(body.get("pinned")) is not bool:
+            if not valid_thread_id(body.get("threadId")) or type(body.get("pinned")) is not bool:
                 return web.json_response({"error": "Expected a conversation ID and pinned boolean"}, status=400)
             updates["changes"] = {body["threadId"]: body["pinned"]}
     try:
@@ -122,6 +122,7 @@ MAX_SEARCH_LIMIT = 200
 MAX_SEARCH_QUERY_CHARS = 256
 MAX_SEARCH_SNIPPET_CHARS = 480
 SEARCH_THREAD_PAGE_SIZE = 100
+SIDEBAR_PAGE_SIZE = 50
 SEARCH_TIMEOUT_SECONDS = 120
 SEARCH_RPC_TIMEOUT_SECONDS = 20
 CHAT_SOURCE_KINDS = ["cli", "vscode", "appServer"]
@@ -1387,11 +1388,11 @@ async def conversation_list(request: web.Request) -> web.Response:
             })
             await upstream.send_json({"method": "initialized", "params": {}})
             result = await backend_rpc(upstream, 2, "thread/list", {
-                "limit": 50, "sourceKinds": CHAT_SOURCE_KINDS,
+                "limit": SIDEBAR_PAGE_SIZE, "sourceKinds": CHAT_SOURCE_KINDS,
                 "sortKey": "recency_at", "sortDirection": "desc", "cursor": cursor,
             })
         threads, continuation = history_page(result, cursor)
-        if len(threads) > 50:
+        if len(threads) > SIDEBAR_PAGE_SIZE:
             raise ValueError("Oversized conversation list")
         summaries = []
         for thread in threads:
@@ -1415,6 +1416,44 @@ async def conversation_list(request: web.Request) -> web.Response:
     )
     response.enable_compression()
     return response
+
+
+async def conversation_forks(request: web.Request) -> web.Response:
+    try:
+        params = await request.json()
+        ids = params.get("threadIds") if isinstance(params, dict) else None
+        if (not isinstance(ids, list) or not 1 <= len(ids) <= SIDEBAR_PAGE_SIZE
+                or not all(valid_thread_id(value) for value in ids)):
+            raise ValueError
+    except (ValueError, TypeError):
+        return web.json_response({"error": "Invalid conversation IDs"}, status=400)
+
+    # List summaries can omit ancestry. Read metadata on one connection and
+    # return only the flags, leaving history and sidebar loading independent.
+    forks = {}
+    try:
+        async with asyncio.timeout(20), connect_backend(close_timeout=1) as (upstream, _):
+            await backend_rpc(upstream, 1, "initialize", {
+                "clientInfo": {"name": "codex_web_forks", "version": APP_VERSION},
+                "capabilities": {"experimentalApi": True},
+            })
+            await upstream.send_json({"method": "initialized", "params": {}})
+            for request_id, thread_id in enumerate(dict.fromkeys(ids), start=2):
+                try:
+                    result = await backend_rpc(upstream, request_id, "thread/read", {
+                        "threadId": thread_id, "includeTurns": False,
+                    }, timeout_seconds=3)
+                except (BackendRPCError, TimeoutError):
+                    continue  # One unavailable thread must not hide the other forks.
+                thread = result.get("thread") if isinstance(result, dict) else None
+                if isinstance(thread, dict) and thread.get("id") == thread_id and "forkedFromId" in thread:
+                    parent = thread["forkedFromId"]
+                    if parent is None or valid_thread_id(parent):
+                        forks[thread_id] = parent is not None
+    except (TimeoutError, BackendRPCError, BackendProtocolError, ClientError, OSError, RuntimeError) as exc:
+        LOG.warning("conversation fork metadata unavailable: %s", exc)
+    # An omitted ID is unknown. Keep successful reads if the connection failed.
+    return web.json_response(forks, headers={"Cache-Control": "no-store"})
 
 
 async def conversation_history(request: web.Request) -> web.Response:
@@ -1674,7 +1713,7 @@ async def relay_websockets(
                 }:
                     params = payload.get("params")
                     thread_id = params.get("threadId") if isinstance(params, dict) else None
-                    if valid_pin_id(thread_id):
+                    if valid_thread_id(thread_id):
                         try:
                             snapshot = await saved_pins(application, changes={thread_id: False})
                             await broadcast_pins(application, snapshot)
@@ -1768,6 +1807,7 @@ def create_app() -> web.Application:
             web.post("/api/search", search_chat_history),
             web.post("/api/history", conversation_history),
             web.post("/api/threads", conversation_list),
+            web.post("/api/thread-forks", conversation_forks),
             web.post("/api/thread-questions", conversation_questions),
             web.post("/api/uploads", upload_files),
             web.get("/healthz", health),

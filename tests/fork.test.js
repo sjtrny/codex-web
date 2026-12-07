@@ -168,15 +168,47 @@ test("a response fork opens a separate chat and preserves the original draft", a
   assert.equal(app.window.location.search, "?thread=response-fork");
   assert.equal(ui.prompt.value, "");
   assert.equal(state.attachments.length, 0);
-  assert.equal(ui.title.textContent, "Fork: Original chat");
+  assert.equal(ui.title.textContent, "Original chat");
+  assert.equal(ui.threadFork.hidden, false);
+  assert.equal(state.threadNodes.get(fork.id).fork.hidden, false);
+  assert.equal(state.threadNodes.get("source").fork.hidden, true);
   assert.equal(ui.cwd.value, "/workspaces/next");
   assert.notEqual(state.settingsByThread.get("source"), state.settingsByThread.get("response-fork"));
   assert.equal(JSON.stringify(app.cachedThread("source").thread), sourceHistory);
   assert.ok(calls.every((call) => ["thread/fork", "thread/resume", "thread/list", "permissionProfile/list"].includes(call.method)));
   assert.equal(state.forkingThreads.size, 0);
   await app.openThread("source");
+  assert.equal(ui.threadFork.hidden, true);
   assert.equal(ui.prompt.value, "Still editing the original draft");
   assert.equal(state.attachments[0].path, "/uploads/unsent.txt");
+});
+
+test("a late fork lookup updates its own row after selection changes and preserves confirmed forks", async (t) => {
+  const app = fixture(t);
+  const { state, ui, window } = app;
+  state.threadListHttp = true;
+  const threads = [app.source, { id: "saved", name: "Original chat", forkedFromId: null }];
+  const lookups = [];
+  let resolveForks;
+  window.fetch = async (url, options) => {
+    if (url === "/api/threads") return { ok: true, json: async () => ({ data: threads }) };
+    assert.equal(url, "/api/thread-forks");
+    lookups.push(JSON.parse(options.body).threadIds);
+    return new Promise((resolve) => { resolveForks = resolve; });
+  };
+  await app.refreshThreads();
+  await app.refreshThreads();
+  assert.deepEqual(lookups, [["source", "saved"]]);
+  app.showStartedThread({ id: "saved", forkedFromId: "parent" });
+  app.beginNewThread();
+  resolveForks({ ok: true, json: async () => ({ source: false, saved: false }) });
+  await new Promise((resolve) => setImmediate(resolve));
+  await app.refreshThreads();
+  assert.equal(lookups.length, 1);
+  assert.equal(state.threadNodes.get("saved").fork.hidden, false);
+  assert.equal(state.threadNodes.get("source").fork.hidden, true);
+  assert.equal(ui.threadFork.hidden, true);
+  assert.equal(ui.title.textContent, "New thread");
 });
 
 test("a final response forks at its completed turn boundary", async (t) => {
