@@ -211,3 +211,33 @@ test("malformed or unavailable storage never prevents an in-memory warning", (t)
   app.notice("");
   assert.ok(visible(app));
 });
+
+test("sidebar pairs remaining percentages with the corresponding Codex window resets", (t) => {
+  const app = fixture(t);
+  app.window.Date.now = () => 1800000000000;
+  app.applyUsageLimits({ ordinaryUsageAllowed: true, rateLimitsByLimitId: { codex: {
+    primary: { windowDurationMins: 300, usedPercent: 100, resetsAt: 1800003600 },
+    secondary: { windowDurationMins: 10080, usedPercent: 0, resetsAt: 1800259200 },
+  } } });
+  const rows = [...app.ui.sidebarUsage.children];
+  assert.deepEqual(rows.map(row => row.textContent), [
+    "5-hour · 0% left · Resets in <1 day", "Weekly · 100% left · Resets in 3 days",
+  ]);
+  app.handleNotification("account/rateLimits/updated", { rateLimits: { limitId: "other" } });
+  assert.equal(app.ui.sidebarUsage.children.length, 2);
+  app.handleNotification("account/updated", { authMode: null });
+  assert.equal(app.ui.sidebarUsage.textContent, "Usage unavailable");
+});
+
+test("sidebar keeps the latest push when an older read finishes", async (t) => {
+  const app = fixture(t);
+  app.state.ready = true;
+  let finish;
+  app.replyWith(() => new Promise(resolve => { finish = resolve; }));
+  const pending = app.refreshUsageLimits();
+  await Promise.resolve();
+  app.handleNotification("account/rateLimits/updated", { rateLimits: { primary: { usedPercent: 40 } } });
+  finish({ rateLimits: { primary: { usedPercent: 10 } } });
+  await pending;
+  assert.equal(app.ui.sidebarUsage.textContent, "Primary · 60% left · Reset time unavailable");
+});

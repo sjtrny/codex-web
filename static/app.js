@@ -94,6 +94,7 @@ const ui = {
   shell: el("shell"),
   chat: el("chat"),
   sidebar: el("sidebar"),
+  sidebarUsage: el("sidebar-usage"),
   sidebarContent: el("sidebar-content"),
   sidebarToggle: el("sidebar-toggle"),
   sidebarResizer: el("sidebar-resizer"),
@@ -262,6 +263,7 @@ const state = {
   connectionStatus: "offline",
   usageLimitWarning: null,
   usageAccountId: null,
+  sidebarUsageRevision: 0,
   usageRevision: 0,
   usageRequest: null,
   usageRefreshTimer: null,
@@ -407,13 +409,57 @@ function validUsageReset(value) {
     ? value : null;
 }
 
-function applyUsageLimits(result) {
+function renderSidebarUsage(bucket) {
+  const rows = [];
+  for (const [key, fallback] of [["primary", "Primary"], ["secondary", "Secondary"], ["individualLimit", "Individual"]]) {
+    const window = bucket?.[key];
+    if (!window) continue;
+    const percent = key === "individualLimit" ? window.remainingPercent : 100 - window.usedPercent;
+    if (key !== "individualLimit" && !Number.isFinite(window.usedPercent)) continue;
+    if (!Number.isFinite(percent) || percent < 0 || percent > 100) continue;
+    const minutes = window.windowDurationMins;
+    let label = fallback;
+    if (minutes === 10080) label = "Weekly";
+    else if (minutes === 1440) label = "Daily";
+    else if (Number.isInteger(minutes) && minutes > 0) {
+      label = minutes % 60 === 0 ? `${minutes / 60}-hour` : `${minutes}-minute`;
+    }
+    const row = document.createElement("div");
+    let reset = "Reset time unavailable";
+    if (validUsageReset(window.resetsAt)) {
+      const at = new Date(window.resetsAt * 1000);
+      const days = (at.getTime() - Date.now()) / 86400000;
+      if (days <= 0) reset = "Awaiting reset";
+      else if (days < 1) reset = "Resets in <1 day";
+      else {
+        const count = Math.ceil(days);
+        reset = `Resets in ${count} ${count === 1 ? "day" : "days"}`;
+      }
+      row.title = at.toLocaleString(undefined, { dateStyle: "full", timeStyle: "short" });
+    }
+    row.textContent = `${label} · ${percent}% left · ${reset}`;
+    rows.push(row);
+  }
+  ui.sidebarUsage.replaceChildren(...(rows.length ? rows : ["Usage unavailable"]));
+}
+
+function applyUsageLimits(result, { notification = false, updateSidebar = true } = {}) {
   if (!result || typeof result !== "object") return;
   const accountId = typeof result.accountId === "string" ? result.accountId : null;
   if (accountId) {
     const changed = state.usageAccountId && state.usageAccountId !== accountId;
     state.usageAccountId = accountId;
-    if (changed) setUsageLimitWarning(null);
+    if (changed) {
+      renderSidebarUsage(null);
+      setUsageLimitWarning(null);
+    }
+  }
+  const legacy = result.rateLimits;
+  const codex = result.rateLimitsByLimitId?.codex
+    ?? (legacy?.limitId && legacy.limitId !== "codex" ? null : legacy);
+  if (updateSidebar && (codex || !notification)) {
+    if (notification) state.sidebarUsageRevision += 1;
+    renderSidebarUsage(codex);
   }
   // Only an explicit backend permission confirms recovery. Sparse snapshots,
   // rounded percentages and elapsed reset times must not dismiss a warning.
@@ -464,15 +510,17 @@ function refreshUsageLimits() {
   if (!state.ready) return Promise.resolve();
   if (state.usageRequest?.socket === state.ws) return state.usageRequest.promise;
   window.clearTimeout(state.usageRefreshTimer);
-  const request = { socket: state.ws, revision: state.usageRevision, promise: null };
+  const request = { socket: state.ws, revision: state.usageRevision, sidebarRevision: state.sidebarUsageRevision, promise: null };
   state.usageRequest = request;
   let superseded = false;
   request.promise = rpc("account/rateLimits/read", { excludeResetCreditDetails: true }, 15000)
     .then((result) => {
       if (state.ws !== request.socket) return;
       superseded = request.revision !== state.usageRevision;
-      if (!superseded) applyUsageLimits(result);
+      if (!superseded) applyUsageLimits(result, { updateSidebar: request.sidebarRevision === state.sidebarUsageRevision });
     }).catch(() => {
+      if (state.ws === request.socket && request.revision === state.usageRevision
+          && request.sidebarRevision === state.sidebarUsageRevision) renderSidebarUsage(null);
       // Limit checks must neither interrupt chat nor erase a known warning.
     }).finally(() => {
       if (state.usageRequest !== request) return;
@@ -3169,6 +3217,7 @@ async function connect() {
   socket.addEventListener("close", () => {
     if (state.ws !== socket) return;
     state.ready = false;
+    renderSidebarUsage(null);
     accountControls?.connectionChanged(false);
     window.clearTimeout(state.usageRefreshTimer);
     state.activeTurns.clear();
@@ -3271,13 +3320,14 @@ function handleNotification(method, params) {
       if (applyPinnedThreads(params)) void refreshThreads();
       return;
     case "account/rateLimits/updated":
-      applyUsageLimits(params);
+      applyUsageLimits(params, { notification: true });
       if (state.usageLimitWarning) void refreshUsageLimits();
       return;
     case "account/updated":
       // This event also covers plan changes and does not identify the account.
       // Keep its warning until a fresh read confirms recovery or a new account.
       state.usageRevision += 1;
+      renderSidebarUsage(null);
       if (params.authMode === null) {
         state.usageAccountId = null;
         setUsageLimitWarning(null);
